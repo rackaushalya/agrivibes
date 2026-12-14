@@ -5,6 +5,8 @@
 - State (`AgriVibeState`): one conversation, saved per thread_id by the checkpointer.
   `messages` belong to the orchestrator alone. `requirements` and `findings` are the shared
   workflow state: specialist tools read the requirements and write their findings.
+  `asked` and `question` are Ask First's (ask_first.py): the details asked for in the current run of
+  questions, and the question this reply asks the farmer.
 - Store: what outlives a conversation. Each farmer's field, under ("farmers", user_id).
 """
 
@@ -13,6 +15,7 @@ from typing import Annotated, Any, NotRequired, TypedDict
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import ModelRequest, dynamic_prompt
+from langgraph.store.base import BaseStore
 
 
 @dataclass
@@ -56,6 +59,14 @@ class AgriVibeState(AgentState):
 
     requirements: NotRequired[Requirements]
     findings: Annotated[dict[str, Finding], merge_findings]
+    asked: NotRequired[list[str]]  # details asked for in the current run of questions, such as ["field"]
+    question: NotRequired[str | None]  # the question this reply asks the farmer; None when it answers
+
+
+def saved_farm(store: BaseStore | None, user_id: str) -> dict | None:
+    """The farmer's saved field and crop from long-term memory, or None. Without a store there is none."""
+    saved = store.get(("farmers", user_id), "farm") if store else None
+    return saved.value if saved else None
 
 
 @dynamic_prompt
@@ -66,10 +77,7 @@ def remember_the_farm(request: ModelRequest[FarmerContext]) -> str:
     farmer talked about last time.
     """
     prompt = request.system_prompt or ""
-    store = request.runtime.store
-    # Without a store (the orchestrator was built without one) there is nothing to remember.
-    saved = store.get(("farmers", request.runtime.context.user_id), "farm") if store else None
-    if saved is None:
+    farm = saved_farm(request.runtime.store, request.runtime.context.user_id)
+    if farm is None:
         return prompt
-    farm = saved.value
     return prompt + f"\n\nThis farmer's saved field is {farm['field_id']} ({farm['crop']}). Use it when they do not name a field."

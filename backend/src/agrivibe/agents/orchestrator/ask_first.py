@@ -1,0 +1,183 @@
+"""Ask First (Case 5): when the farmer leaves out a detail the question needs, ask before any specialist runs.
+
+The model understands the farmer's words: what kind of question it is, and which field "Minneriya" means.
+Code enforces the rules, so they hold even when the model gets it wrong:
+
+- `NEEDS`: what each question type needs. `clarify` refuses to ask for anything else.
+- `clarify`: the tool the model calls to ask. It refuses a question about a known field, a detail already
+  asked for, or a third question in a row. The wording is fixed, so it is always one short question.
+- `SPECIALIST_NEEDS`: what each specialist needs before it may run. The FieldSat specialists check it
+  inside their tool; the `AskFirst` middleware checks it for the Advisory Agent, before the call runs.
+- `AskFirst`: ends the turn once a question is asked, and blocks every specialist called in the same step.
+"""
+
+from typing import Any, Literal
+
+from langchain.agents.middleware import AgentMiddleware, hook_config
+from langchain.messages import ToolMessage
+from langchain.tools import ToolRuntime, tool
+from langchain_core.messages import AIMessage
+from langgraph.types import Command
+
+from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Requirements, saved_farm
+from agrivibe.core.guardrails import record
+
+QuestionType = Literal["decision", "field_state", "knowledge"]
+Detail = Literal["field", "problem"]
+
+# What each question type needs before AgriVibe can answer it.
+NEEDS: dict[str, tuple[str, ...]] = {
+    "decision": ("field", "problem"),  # "Should I spray?"
+    "field_state": ("field",),  # "Is my field stressed?"
+    "knowledge": (),  # "When is the first top dressing due?"
+}
+# What each specialist needs before it may run. The decision's needs sit on the Advisory Agent, which makes it.
+SPECIALIST_NEEDS: dict[str, tuple[str, ...]] = {
+    "ask_weather_agent": ("field",),
+    "ask_farm_context_agent": ("field",),
+    "ask_advisory_agent": ("field", "problem"),
+    "ask_knowledge_agent": (),
+}
+QUESTIONS = {
+    "field": "Which field is this about?",
+    "problem": "What problem do you see on the crop, such as a pest, disease or yellowing?",
+}
+MAX_QUESTIONS_IN_A_ROW = 2
+# Problems that say nothing. save_requirements refuses them, so the model cannot skip asking with a placeholder.
+PLACEHOLDERS = {"", "?", "-", "unknown", "none", "n/a", "na", "not given", "not known", "not specified", "tbd"}
+
+WAIT_FOR_ANSWER = "Not run: you are asking the farmer a question in this reply. Wait for their answer."
+ONE_QUESTION = "Not asked: you can ask the farmer only one question in a reply."
+
+
+def is_real_problem(problem: str | None) -> bool:
+    """True when the problem says something, not a placeholder such as "unknown"."""
+    return bool(problem) and problem.strip().lower().rstrip(".") not in PLACEHOLDERS
+
+
+def missing_details(needs: tuple[str, ...], requirements: Requirements | None) -> list[str]:
+    """The details in `needs` that the saved requirements do not hold yet."""
+    have = set()
+    if requirements and requirements.get("field_id"):
+        have.add("field")
+    if requirements and is_real_problem(requirements.get("problem")):
+        have.add("problem")
+    return [detail for detail in needs if detail not in have]
+
+
+def known_field(state: dict[str, Any], saved: dict | None) -> str | None:
+    """The field this conversation is about: the saved requirements' field, else the farmer's saved field."""
+    requirements = state.get("requirements")
+    if requirements and requirements.get("field_id"):
+        return requirements["field_id"]
+    return saved["field_id"] if saved else None
+
+
+def why_not_ask(question_type: str, missing: str, state: dict[str, Any], saved: dict | None) -> str | None:
+    """The reason `clarify` must not ask this question, or None when it may.
+
+    Args:
+        question_type: decision, field_state or knowledge.
+        missing: The detail the model wants to ask for: field or problem.
+        state: The orchestrator's state: requirements, the details already asked for, this reply's question.
+        saved: The farmer's saved field from long-term memory, or None.
+    """
+    asked = state.get("asked") or []
+    if missing not in NEEDS[question_type]:
+        return f"Not asked: a {question_type} question does not need the {missing}. Answer it without asking."
+    if state.get("question"):
+        return ONE_QUESTION
+    if missing == "field" and (field := known_field(state, saved)):
+        return f"Not asked: the field is known ({field}). Use it; call save_requirements if it is not saved yet."
+    if len(asked) >= MAX_QUESTIONS_IN_A_ROW:
+        return (
+            f"Not asked: you already asked {len(asked)} questions in a row. Do not ask again. Answer with what you "
+            "know, and tell the farmer what is missing."
+        )
+    if missing in asked:
+        return (
+            f"Not asked: you already asked for the {missing}, and the farmer's last message is their answer. "
+            "Use it, or tell the farmer what is missing."
+        )
+    return None
+
+
+@tool(parse_docstring=True)
+def clarify(
+    question_type: QuestionType, missing: Detail, runtime: ToolRuntime[FarmerContext, AgriVibeState]
+) -> Command | str:
+    """Ask the farmer for one detail the question needs, before you call any specialist. It ends your turn.
+
+    Call it on its own. The question is sent for you; the farmer's next message is the answer.
+
+    Args:
+        question_type: decision (needs the field and the problem), field_state (needs the field) or
+            knowledge (needs nothing).
+        missing: The detail to ask for: field or problem. Ask for the field first.
+    """
+    saved = saved_farm(runtime.store, runtime.context.user_id)
+    refusal = why_not_ask(question_type, missing, runtime.state, saved)
+    if refusal:
+        record("clarify_refused", refusal)
+        return refusal
+    question = QUESTIONS[missing]
+    return Command(update={
+        "asked": [*(runtime.state.get("asked") or []), missing],
+        "question": question,
+        "messages": [ToolMessage(f"Asked the farmer: {question}", tool_call_id=runtime.tool_call_id)],
+    })
+
+
+class AskFirst(AgentMiddleware):
+    """Makes an accepted question the reply, and keeps specialists from running before the farmer answers."""
+
+    def before_agent(self, state, runtime) -> dict[str, Any] | None:
+        """A new message from the farmer: the last reply's question is answered. (ChatService also clears it.)"""
+        return {"question": None} if state.get("question") else None
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state, runtime) -> dict[str, Any] | None:
+        """Once clarify has asked, the question is the reply: end the turn without another model call."""
+        question = state.get("question")
+        if not question:
+            return None
+        return {"messages": [AIMessage(content=question)], "jump_to": "end"}
+
+    def after_model(self, state, runtime) -> dict[str, Any] | None:
+        """Answers the calls that must not run with a refusal, before the tools node runs them.
+
+        A call that already has its ToolMessage is not run. When every call is refused, the model is called
+        again and reads why. The Advisory Agent is checked here and not inside its tool: its tool's answer
+        goes straight to the farmer (return_direct), so a refusal from inside it would end the turn.
+        """
+        last = state["messages"][-1]
+        if not isinstance(last, AIMessage) or not last.tool_calls:
+            return None
+        asking = [call for call in last.tool_calls if call["name"] == "clarify"]
+        refusals = []
+        for call in last.tool_calls:
+            reason = None
+            if asking and call["name"] == "clarify" and call is not asking[0]:
+                reason = ONE_QUESTION
+            elif asking and call["name"] in SPECIALIST_NEEDS:
+                reason = WAIT_FOR_ANSWER
+            elif call["name"] == "ask_advisory_agent":
+                missing = missing_details(SPECIALIST_NEEDS[call["name"]], state.get("requirements"))
+                if missing:
+                    reason = (
+                        f"Not run: the {' and the '.join(missing)} is not saved yet. Call save_requirements if "
+                        f"the farmer told you, or clarify to ask them."
+                    )
+            if reason:
+                record("ask_first_blocked", f"{call['name']}: {reason}")
+                refusals.append(ToolMessage(reason, tool_call_id=call["id"], name=call["name"], status="error"))
+        return {"messages": refusals} if refusals else None
+
+    def after_agent(self, state, runtime) -> dict[str, Any] | None:
+        """A reply that answers, not asks, ends the run of questions: the next question may ask again."""
+        if state.get("question") or not state.get("asked"):
+            return None
+        return {"asked": []}
+
+
+ask_first = AskFirst()

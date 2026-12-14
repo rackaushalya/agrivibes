@@ -14,6 +14,7 @@ from langchain.tools import BaseTool, ToolRuntime, tool
 from langgraph.types import Command
 
 from agrivibe.agents.fieldsat import FieldContext
+from agrivibe.agents.orchestrator.ask_first import SPECIALIST_NEEDS, is_real_problem, missing_details
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
 
 logger = logging.getLogger(__name__)
@@ -58,7 +59,7 @@ def save_finding(name: str, finding: Finding, runtime: ToolRuntime) -> Command:
 @tool(parse_docstring=True)
 def save_requirements(
     field_id: str, crop: str, problem: str, timeframe: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]
-) -> Command:
+) -> Command | str:
     """Save what the farmer needs. Call it once you know the field, before you ask a specialist about it.
 
     Args:
@@ -67,6 +68,9 @@ def save_requirements(
         problem: The farmer's question or problem, in a few words.
         timeframe: The period it is about, for example "this week". Use "now" if the farmer gave none.
     """
+    # Ask First: a placeholder problem would let a decision skip asking the farmer what is wrong.
+    if not is_real_problem(problem):
+        return "Not saved: the problem is empty or unknown. Use the farmer's own words, or ask them with clarify."
     requirements = Requirements(field_id=field_id, crop=crop, problem=problem, timeframe=timeframe)
     # Long-term memory: the farmer's field is still known in their next conversation.
     if runtime.store is not None:
@@ -97,8 +101,15 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
     async def ask_fieldsat_agent(agent, name: str, task: str, runtime: ToolRuntime[FarmerContext, AgriVibeState]):
         """Runs the Weather or Farm Context Agent on the saved field and saves its report as a finding."""
         requirements = runtime.state.get("requirements")
-        if not requirements:
-            finding = Finding(summary="No field is saved yet. Call save_requirements first.", data={})
+        # Ask First: the specialist refuses until the details it needs are saved (SPECIALIST_NEEDS).
+        if missing_details(SPECIALIST_NEEDS[f"ask_{name}_agent"], requirements):
+            finding = Finding(
+                summary=(
+                    "No field is saved yet. Call save_requirements first if the farmer named a field, "
+                    "or clarify to ask them which field. This agent did not run."
+                ),
+                data={},
+            )
             return save_finding(name, finding, runtime)
         try:
             result = await agent.ainvoke(
