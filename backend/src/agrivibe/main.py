@@ -5,12 +5,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from agrivibe.api import ask, chat, feedback, knowledge
+from agrivibe.core.guardrails import install_log_redaction
 from agrivibe.core.mcp import load_fieldsat
 from agrivibe.dependencies import build_chat_service, get_settings
 
 # Print our own INFO lines, such as how long each rerank took. Libraries stay at WARNING.
 logging.basicConfig(format="%(levelname)s:     %(name)s: %(message)s")
 logging.getLogger("agrivibe").setLevel(logging.INFO)
+# Case 3: NIC and phone numbers never reach the logs, whichever logger writes them.
+install_log_redaction()
 
 
 @asynccontextmanager
