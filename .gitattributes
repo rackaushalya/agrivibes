@@ -1,0 +1,2 @@
+# PDFs are binary: never convert line endings (the hand-built attack PDF has LF bytes and xref offsets).
+*.pdf binary
