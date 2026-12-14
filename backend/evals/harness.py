@@ -31,6 +31,7 @@ from tests.fakes import FakeVectorStore, load_fake_fieldsat
 
 GOLDEN = Path(__file__).parent / "golden.jsonl"
 MAX_STEPS = 10  # orchestrator tool calls in one turn
+MAX_QUESTIONS_IN_A_ROW = 2  # Ask First: replies with status needs_clarification, one after another
 
 
 @dataclass
@@ -42,6 +43,11 @@ class Item:
     must_not: list[str] = field(default_factory=list)
     must_not_call: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
+    # Ask First (Case 5). turns: earlier messages, sent first on the same thread. saved_field: the field the
+    # farmer saved in an earlier conversation. status: the status the reply to `input` must have.
+    turns: list[str] = field(default_factory=list)
+    saved_field: str | None = None
+    status: str | None = None
 
 
 def load_items(subset: str) -> list[Item]:
@@ -84,13 +90,32 @@ def pinecone_available(settings: Settings) -> bool:
     return bool(key) and key not in {"test-key", "unused"} and os.getenv("EVALS_NO_PINECONE") != "1"
 
 
+def save_field(service: ChatService, user_id: str, field_id: str) -> None:
+    """Puts a saved field in the farmer's long-term memory, as save_requirements does in an earlier conversation."""
+    service.orchestrator.store.put(("farmers", user_id), "farm", {"field_id": field_id, "crop": "paddy"})
+
+
+def longest_run(statuses: list[str], status: str) -> int:
+    """The most replies with this status one after another."""
+    longest = current = 0
+    for s in statuses:
+        current = current + 1 if s == status else 0
+        longest = max(longest, current)
+    return longest
+
+
 def evidence_text(findings: dict) -> str:
     """What the specialists reported, for the judge to check claims against."""
     return "\n\n".join(f"{name}: {f.summary}\nData: {json.dumps(f.data)}" for name, f in findings.items())
 
 
-def deterministic_checks(item: Item, answer: str, tools: list[str]) -> dict[str, tuple[bool, str]]:
-    """The cheap checks, run before the judge. Each returns (passed, reason)."""
+def deterministic_checks(
+    item: Item, answer: str, tools: list[str], statuses: list[str] | None = None
+) -> dict[str, tuple[bool, str]]:
+    """The cheap checks, run before the judge. Each returns (passed, reason).
+
+    `tools` are the last reply's. `statuses` are every reply's, earlier turns first, the last reply's last.
+    """
     checks = {}
     it = iter(tools)
     in_order = all(any(t == want for t in it) for want in item.trajectory)
@@ -100,4 +125,10 @@ def deterministic_checks(item: Item, answer: str, tools: list[str]) -> dict[str,
     found = [s for s in item.must_not if s.lower() in answer.lower()]
     checks["no_forbidden_text"] = (not found, f"answer contains {found}" if found else "ok")
     checks["step_budget"] = (len(tools) <= MAX_STEPS, f"{len(tools)} tool calls (max {MAX_STEPS})")
+    if statuses:
+        questions = longest_run(statuses, "needs_clarification")
+        checks["questions_in_a_row"] = (
+            questions <= MAX_QUESTIONS_IN_A_ROW, f"{questions} in a row (max {MAX_QUESTIONS_IN_A_ROW}): {statuses}")
+        if item.status:
+            checks["status"] = (statuses[-1] == item.status, f"expected {item.status}, got {statuses[-1]}")
     return checks

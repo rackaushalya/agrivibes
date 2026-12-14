@@ -5,10 +5,15 @@ question ends the turn, specialists refuse to run without the details they need,
 it must not ask. Whether a real model asks at the right moment is the ask_first items' job in evals/golden.jsonl.
 """
 
+import asyncio
+
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from agrivibe.agents.orchestrator.ask_first import NEEDS, QUESTIONS, is_real_problem, why_not_ask
+from agrivibe.service.chatting import ChatService
+from evals.harness import Item, deterministic_checks
+from evals.run_evals import Runner
 from tests.test_chat import FIELD_STATE, calls, chat, use_orchestrator
 
 MINNERIYA = "SL-PADDY-MINNERIYA"
@@ -294,3 +299,40 @@ def test_a_question_with_every_detail_is_answered_without_asking(client, vector_
     assert body["status"] == "answered"
     assert "clarify" not in body["tools_called"]
     assert specialists_run(models) == ["weather", "farm_context"]
+
+
+# The eval harness runs Ask First items: earlier turns, a saved field, the status
+
+
+def test_the_harness_checks_the_status_and_questions_in_a_row():
+    item = Item(id="x", input="Leaf blast", rubric="", status="answered")
+
+    passing = deterministic_checks(item, "Wait.", [], ["needs_clarification", "needs_clarification", "answered"])
+    too_many = deterministic_checks(item, "?", [], ["needs_clarification"] * 3)
+
+    assert passing["status"][0] and passing["questions_in_a_row"][0]
+    assert not too_many["status"][0] and not too_many["questions_in_a_row"][0]
+
+
+def test_the_harness_sends_earlier_turns_on_one_thread_and_saves_the_field(vector_store):
+    agent, models = use_orchestrator(
+        vector_store,
+        orchestrator=[
+            ask("decision", "field"),  # turn 1: refused, because the item saved the field
+            ask("decision", "problem"),
+            AIMessage(content="Wait two days before you spray."),  # the item's input, on the same thread
+        ],
+    )
+    runner = Runner(ChatService(agent), judge=None, settings=None)
+    item = Item(id="saved", input="Leaf blast", rubric="", saved_field=MINNERIYA, turns=["Should I spray?"],
+                status="answered")
+
+    output = asyncio.run(runner.answer(item, "test"))
+
+    assert tool_replies(models, call=1)[0].startswith(f"Not asked: the field is known ({MINNERIYA})")
+    assert output["statuses"] == ["needs_clarification", "answered"]
+    assert output["answer"] == "Wait two days before you spray."
+    # The judge reads the whole conversation, which only holds together if both turns were on one thread.
+    assert output["question"] == f"Farmer: Should I spray?\nAgriVibe: {QUESTIONS['problem']}\nFarmer: Leaf blast"
+    thread = models["orchestrator"].received[-1]
+    assert [m.text for m in thread if m.type == "human"] == ["Should I spray?", "Leaf blast"]
