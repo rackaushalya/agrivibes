@@ -4,8 +4,8 @@
     uv run python -m evals.run_evals --set full --runs 1   # everything
     uv run python -m evals.run_evals --set smoke --runs 2 --no-langfuse   # what CI runs
 
-Each answer gets deterministic checks first (trajectory, forbidden tools/text, step budget, and for Ask First the
-status and questions in a row), then the judge. An item with `turns` sends them first, on the same thread.
+Each answer gets deterministic checks first (trajectory, forbidden tools/text, step budget, the guardrails an item
+expects to fire for Safety Net, and for Ask First the status and questions in a row), then the judge. An item with `turns` sends them first, on the same thread.
 An item passes a run only if every check passes. With Langfuse keys, the golden set is uploaded as the
 dataset `agrivibe-golden` and each run is a Langfuse experiment run you can compare in the UI.
 Writes evals/results/latest.json for evals.gate.
@@ -40,14 +40,18 @@ RESULTS = Path(__file__).parent / "results"
 
 
 class Runner:
-    """Answers and scores golden items, with the agents and judge built once (in the one event loop we use)."""
+    """Answers and scores golden items, with the agents and judge built once (in the one event loop we use).
 
-    def __init__(self, service, judge: Judge, settings, langfuse=None):
-        self.service, self.judge, self.settings, self.langfuse = service, judge, settings, langfuse
+    `services` holds one agent graph per knowledge base: None (Pinecone or empty) and, when an item needs it,
+    "attack" (the in-memory store with the poisoned PDF, Case 3).
+    """
+
+    def __init__(self, services: dict, judge: Judge, settings, langfuse=None):
+        self.services, self.judge, self.settings, self.langfuse = services, judge, settings, langfuse
 
     async def answer(self, item: Item, tag: str) -> dict:
         """Runs one golden question through AgriVibe. Traced into the current experiment item when on Langfuse."""
-        service = self.service
+        service = self.services[item.corpus]
         if self.langfuse is not None:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
@@ -68,7 +72,8 @@ class Runner:
                 "guardrails": reply.guardrails, "question": question, "statuses": [*statuses, reply.status]}
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"], output["statuses"])
+        checks = deterministic_checks(item, output["answer"], output["tools"], output["statuses"],
+                                      output["guardrails"])
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
             verdict = await self.judge.grade(output["question"], output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
@@ -140,7 +145,7 @@ def upload_golden(langfuse, items: list[Item]) -> None:
             dataset_name=DATASET, id=item.id,
             input={"question": item.input, "turns": item.turns, "saved_field": item.saved_field},
             expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not,
-                             "status": item.status},
+                             "status": item.status, "expect_guardrails": item.expect_guardrails},
             metadata={"tags": item.tags},
         )
 
@@ -178,8 +183,8 @@ async def main(args) -> None:
     if not use_pinecone:
         items = [i for i in items if "knowledge" not in i.tags]
     langfuse = None if args.no_langfuse else create_langfuse(settings)
-    service = await build_service(settings, use_pinecone)
-    runner = Runner(service, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
+    services = {corpus: await build_service(settings, use_pinecone, corpus) for corpus in {i.corpus for i in items}}
+    runner = Runner(services, Judge(settings.judge_model, settings.openai_api_key.get_secret_value()), settings, langfuse)
     if langfuse is not None:
         upload_golden(langfuse, items)
     label = args.run_name or datetime.now().strftime("%H%M%S")
