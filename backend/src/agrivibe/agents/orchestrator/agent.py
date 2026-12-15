@@ -3,6 +3,7 @@ from langchain_core.language_models import BaseChatModel
 from langgraph.store.base import BaseStore
 from langgraph.types import Checkpointer
 
+from agrivibe.agents.orchestrator.ask_first import ask_first, clarify
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, remember_the_farm
 from agrivibe.agents.orchestrator.prompts import SYSTEM_PROMPT
 from agrivibe.agents.orchestrator.tools import make_specialist_tools, save_requirements
@@ -22,7 +23,8 @@ def build_orchestrator(
 ):
     """Builds the orchestrator: the one agent the farmer talks to.
 
-    It works out what the farmer needs and calls the specialists as tools. Only the
+    It works out what the farmer needs and calls the specialists as tools. When a detail the question
+    needs is missing, it asks the farmer first (ask_first.py). Only the
     orchestrator keeps the conversation; every specialist starts fresh on each call.
 
     Args:
@@ -44,13 +46,15 @@ def build_orchestrator(
     tools = [
         *pick_tools(fieldsat.tools, "list_fields"),
         save_requirements,
+        clarify,
         *make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, advisory_agent),
     ]
     return create_agent(
         model,
         tools=tools,
         system_prompt=fieldsat.prompt(SYSTEM_PROMPT),
-        middleware=[*guardrails, remember_the_farm],
+        # Guardrails first, as before. Ask First last, so its after_model check runs before the others'.
+        middleware=[*guardrails, remember_the_farm, ask_first],
         state_schema=AgriVibeState,
         context_schema=FarmerContext,
         checkpointer=checkpointer,

@@ -55,8 +55,8 @@ class ChatService:
             thread_id: The conversation to continue. A new one is started when empty.
 
         Returns:
-            The reply, the tools the orchestrator called for it, and the saved requirements
-            and findings.
+            The reply, whether it answers or asks the farmer a question, the tools the orchestrator
+            called for it, and the saved requirements and findings.
         """
         thread_id = thread_id or str(uuid4())
         trace_id, tracer = None, self.tracer
@@ -64,8 +64,9 @@ class ChatService:
             trace_id, tracer = self.observability.new_trace()
         events = start_recording()  # guardrails and tool errors append here during the run
         result = await self.orchestrator.ainvoke(
-            # The empty findings clear the last question's evidence (see merge_findings).
-            {"messages": [{"role": "user", "content": message}], "findings": {}},
+            # The empty findings clear the last question's evidence (see merge_findings), and the
+            # question is cleared because this message answers it (Ask First).
+            {"messages": [{"role": "user", "content": message}], "findings": {}, "question": None},
             run_config("chat", thread_id, tracer, user_id, self.tags),
             context=FarmerContext(user_id=user_id),
         )
@@ -76,6 +77,7 @@ class ChatService:
             user_id=user_id,
             thread_id=thread_id,
             answer=result["messages"][-1].text,
+            status="needs_clarification" if result.get("question") else "answered",
             tools_called=tools_called(current_turn(result["messages"])),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},

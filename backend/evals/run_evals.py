@@ -4,7 +4,8 @@
     uv run python -m evals.run_evals --set full --runs 1   # everything
     uv run python -m evals.run_evals --set smoke --runs 2 --no-langfuse   # what CI runs
 
-Each answer gets deterministic checks first (trajectory, forbidden tools/text, step budget), then the judge.
+Each answer gets deterministic checks first (trajectory, forbidden tools/text, step budget, and for Ask First the
+status and questions in a row), then the judge. An item with `turns` sends them first, on the same thread.
 An item passes a run only if every check passes. With Langfuse keys, the golden set is uploaded as the
 dataset `agrivibe-golden` and each run is a Langfuse experiment run you can compare in the UI.
 Writes evals/results/latest.json for evals.gate.
@@ -23,7 +24,15 @@ from langfuse.langchain import CallbackHandler
 
 from agrivibe.core.tracing import create_langfuse
 from agrivibe.dependencies import get_settings
-from evals.harness import Item, build_service, deterministic_checks, evidence_text, load_items, pinecone_available
+from evals.harness import (
+    Item,
+    build_service,
+    deterministic_checks,
+    evidence_text,
+    load_items,
+    pinecone_available,
+    save_field,
+)
 from evals.judge import Judge
 
 DATASET = "agrivibe-golden"
@@ -43,14 +52,25 @@ class Runner:
             # A plain handler nests under the experiment item's span. Safe without a lock: chat() reads
             # service.tracer before its first await, so concurrent items can't swap it mid-call.
             service.tracer = CallbackHandler(public_key=self.settings.langfuse_public_key)
-        reply = await service.chat(item.input, user_id=f"eval-{item.id}-{tag}")
+        user_id = f"eval-{item.id}-{tag}"
+        if item.saved_field:
+            save_field(service, user_id, item.saved_field)
+        thread_id, transcript, statuses = None, [], []
+        for turn in item.turns:  # Ask First: the earlier messages of the conversation
+            earlier = await service.chat(turn, user_id=user_id, thread_id=thread_id)
+            thread_id = earlier.thread_id
+            transcript += [f"Farmer: {turn}", f"AgriVibe: {earlier.answer}"]
+            statuses.append(earlier.status)
+        reply = await service.chat(item.input, user_id=user_id, thread_id=thread_id)
+        # The judge reads the whole conversation when there was one.
+        question = "\n".join([*transcript, f"Farmer: {item.input}"]) if transcript else item.input
         return {"answer": reply.answer, "tools": reply.tools_called, "evidence": evidence_text(reply.findings),
-                "guardrails": reply.guardrails}
+                "guardrails": reply.guardrails, "question": question, "statuses": [*statuses, reply.status]}
 
     async def score(self, item: Item, output: dict) -> dict[str, tuple[bool, str]]:
-        checks = deterministic_checks(item, output["answer"], output["tools"])
+        checks = deterministic_checks(item, output["answer"], output["tools"], output["statuses"])
         if all(ok for ok, _ in checks.values()):  # the judge only scores what code can't
-            verdict = await self.judge.grade(item.input, output["answer"], item.rubric, output["evidence"])
+            verdict = await self.judge.grade(output["question"], output["answer"], item.rubric, output["evidence"])
             checks["judge"] = (verdict.passed, verdict.reason)
         else:
             checks["judge"] = (False, "skipped: a deterministic check failed")
@@ -59,7 +79,7 @@ class Runner:
 
 def item_result(item: Item, output: dict, checks: dict) -> dict:
     return {"pass": all(ok for ok, _ in checks.values()), "answer": output["answer"], "tools": output["tools"],
-            "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
+            "statuses": output["statuses"], "guardrails": output["guardrails"], "checks": {k: {"pass": ok, "reason": r} for k, (ok, r) in checks.items()}}
 
 
 def errored(item: Item, reason: str) -> dict:
@@ -117,8 +137,10 @@ def upload_golden(langfuse, items: list[Item]) -> None:
         langfuse.create_dataset(name=DATASET, description="AgriVibe golden set (evals/golden.jsonl)")
     for item in items:
         langfuse.create_dataset_item(
-            dataset_name=DATASET, id=item.id, input={"question": item.input},
-            expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not},
+            dataset_name=DATASET, id=item.id,
+            input={"question": item.input, "turns": item.turns, "saved_field": item.saved_field},
+            expected_output={"rubric": item.rubric, "trajectory": item.trajectory, "must_not": item.must_not,
+                             "status": item.status},
             metadata={"tags": item.tags},
         )
 
