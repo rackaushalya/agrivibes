@@ -16,6 +16,7 @@ from langgraph.types import Command
 from agrivibe.agents.fieldsat import FieldContext
 from agrivibe.agents.orchestrator.ask_first import SPECIALIST_NEEDS, is_real_problem, missing_details
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Finding, Requirements
+from agrivibe.core.guardrails import record
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,8 @@ def make_specialist_tools(weather_agent, farm_context_agent, knowledge_agent, ad
                 ),
                 data={},
             )
+            # Logged and traced, so an empty finding ("No data from ...") can be traced back to this refusal.
+            record("ask_first_blocked", f"ask_{name}_agent: {finding['summary']}")
             return save_finding(name, finding, runtime)
         try:
             result = await agent.ainvoke(

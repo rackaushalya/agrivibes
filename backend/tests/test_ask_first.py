@@ -6,11 +6,12 @@ it must not ask. Whether a real model asks at the right moment is the ask_first 
 """
 
 import asyncio
+import logging
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
-from agrivibe.agents.orchestrator.ask_first import NEEDS, QUESTIONS, is_real_problem, why_not_ask
+from agrivibe.agents.orchestrator.ask_first import NEEDS, QUESTIONS, SAVE_FIRST, is_real_problem, why_not_ask
 from agrivibe.service.chatting import ChatService
 from evals.harness import Item, deterministic_checks
 from evals.run_evals import Runner
@@ -272,6 +273,54 @@ def test_specialists_refuse_without_the_details_even_if_the_model_skips_clarify(
     assert tool_replies(models, call=3)[0].startswith("Not run: the field and the problem is not saved yet")
     assert body["status"] == "needs_clarification"
     assert body["answer"] == QUESTIONS["field"]
+
+
+def test_specialists_called_with_save_requirements_run_in_the_next_step(client, vector_store):
+    # Found in a real-model run: after "Leaf blast" the model saved the requirements and called the Farm Context
+    # Agent in one step. Tools in one step read the state from before it, so the agent saw no field, did not run,
+    # and the farmer saw "No data from Farm context". Now the call is refused and the model calls it again.
+    _, models = use_orchestrator(
+        vector_store,
+        **{**SPRAY_CONVERSATION, "orchestrator": [
+            calls(("save_requirements", LEAF_BLAST),
+                  ("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
+                  ("ask_weather_agent", {"task": "Rain last week and next 48 hours"})),
+            calls(("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
+                  ("ask_weather_agent", {"task": "Rain last week and next 48 hours"})),
+            calls(("ask_advisory_agent", {"decision": "Should the farmer spray for leaf blast this week?"})),
+        ]},
+    )
+
+    body = chat(client, "Should I spray my Minneriya field? It has leaf blast.")
+
+    replies = tool_replies(models, call=1)
+    assert replies.count(SAVE_FIRST) == 2
+    assert any(reply.startswith("Saved:") for reply in replies)
+    assert "ask_first_blocked" in body["guardrails"]
+    # The second step ran both agents on the saved field, so the Advisory Agent had real evidence.
+    assert specialists_run(models) == ["weather", "farm_context", "advisory"]
+    assert body["findings"]["farm_context"]["data"]
+    assert body["findings"]["weather"]["data"]
+    assert body["status"] == "answered"
+    assert body["answer"].startswith("Wait two days")
+
+
+def test_a_specialist_that_refuses_for_no_saved_field_is_logged(client, vector_store, caplog):
+    caplog.set_level(logging.INFO, logger="agrivibe.core.guardrails")
+    _, models = use_orchestrator(
+        vector_store,
+        orchestrator=[
+            calls(("ask_farm_context_agent", {"task": "NDVI trend"})),  # the model skips save_requirements
+            ask("field_state", "field"),
+        ],
+    )
+
+    body = chat(client, "Is my field stressed?")
+
+    assert models["farm_context"].calls == 0
+    assert body["findings"]["farm_context"]["data"] == {}
+    assert "ask_first_blocked" in body["guardrails"]
+    assert "guardrail ask_first_blocked: ask_farm_context_agent: No field is saved yet" in caplog.text
 
 
 def test_a_saved_field_is_not_enough_for_the_advisory_agent(client, vector_store):

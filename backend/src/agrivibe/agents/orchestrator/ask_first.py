@@ -9,6 +9,8 @@ Code enforces the rules, so they hold even when the model gets it wrong:
 - `SPECIALIST_NEEDS`: what each specialist needs before it may run. The FieldSat specialists check it
   inside their tool; the `AskFirst` middleware checks it for the Advisory Agent, before the call runs.
 - `AskFirst`: ends the turn once a question is asked, and blocks every specialist called in the same step.
+  It also holds back specialists called in the same step as `save_requirements`: tools in one step all read
+  the state from before the step, so they would not see the details being saved. The model calls them again.
 """
 
 from typing import Any, Literal
@@ -48,6 +50,10 @@ PLACEHOLDERS = {"", "?", "-", "unknown", "none", "n/a", "na", "not given", "not 
 
 WAIT_FOR_ANSWER = "Not run: you are asking the farmer a question in this reply. Wait for their answer."
 ONE_QUESTION = "Not asked: you can ask the farmer only one question in a reply."
+SAVE_FIRST = (
+    "Not run: you called it in the same step as save_requirements, so it could not see the saved details. "
+    "Call it again now."
+)
 
 
 def is_real_problem(problem: str | None) -> bool:
@@ -149,11 +155,16 @@ class AskFirst(AgentMiddleware):
         A call that already has its ToolMessage is not run. When every call is refused, the model is called
         again and reads why. The Advisory Agent is checked here and not inside its tool: its tool's answer
         goes straight to the farmer (return_direct), so a refusal from inside it would end the turn.
+
+        Specialists called next to save_requirements are refused too. The tools in one step all read the state
+        from before it, so they would run without the details being saved (and the FieldSat ones would return
+        nothing). After the save, the model is called again and calls them in a step of their own.
         """
         last = state["messages"][-1]
         if not isinstance(last, AIMessage) or not last.tool_calls:
             return None
         asking = [call for call in last.tool_calls if call["name"] == "clarify"]
+        saving = any(call["name"] == "save_requirements" for call in last.tool_calls)
         refusals = []
         for call in last.tool_calls:
             reason = None
@@ -161,6 +172,8 @@ class AskFirst(AgentMiddleware):
                 reason = ONE_QUESTION
             elif asking and call["name"] in SPECIALIST_NEEDS:
                 reason = WAIT_FOR_ANSWER
+            elif saving and call["name"] in SPECIALIST_NEEDS:
+                reason = SAVE_FIRST
             elif call["name"] == "ask_advisory_agent":
                 missing = missing_details(SPECIALIST_NEEDS[call["name"]], state.get("requirements"))
                 if missing:
