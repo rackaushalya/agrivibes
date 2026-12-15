@@ -4,6 +4,10 @@ The model understands the farmer's words: what kind of question it is, and which
 Code enforces the rules, so they hold even when the model gets it wrong:
 
 - `NEEDS`: what each question type needs. `clarify` refuses to ask for anything else.
+- The problem a decision needs is what the decision is for: a problem the farmer sees (a pest, disease or
+  yellowing) or a goal with a target, such as "apply fertiliser" or "spray fungicide". `clarify` refuses to ask
+  for the problem when the farmer's words name such a goal (`GOAL`), and `save_requirements` refuses a bare
+  action with no target ("spray"), so only "Should I spray?" leads to the problem question.
 - `clarify`: the tool the model calls to ask. It refuses a question about a known field, a detail already
   asked for, or a third question in a row. The wording is fixed, so it is always one short question.
 - `SPECIALIST_NEEDS`: what each specialist needs before it may run. The FieldSat specialists check it
@@ -13,12 +17,13 @@ Code enforces the rules, so they hold even when the model gets it wrong:
   the state from before the step, so they would not see the details being saved. The model calls them again.
 """
 
+import re
 from typing import Any, Literal
 
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain.messages import ToolMessage
 from langchain.tools import ToolRuntime, tool
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from agrivibe.agents.orchestrator.memory import AgriVibeState, FarmerContext, Requirements, saved_farm
@@ -47,6 +52,14 @@ QUESTIONS = {
 MAX_QUESTIONS_IN_A_ROW = 2
 # Problems that say nothing. save_requirements refuses them, so the model cannot skip asking with a placeholder.
 PLACEHOLDERS = {"", "?", "-", "unknown", "none", "n/a", "na", "not given", "not known", "not specified", "tbd"}
+# A goal with a target is a decision's problem: what to apply, or what to do with the crop. "Spray" names no target.
+GOAL = re.compile(
+    r"\b(?:fertili[sz]\w*|urea|top[- ]?dressing|(?:fungi|insecti|herbi|weedi|pesti)cides?|harvest\w*)\b",
+    re.IGNORECASE,
+)
+# A problem made only of these words is an action with no target, such as "spray this week": not a problem.
+BARE_ACTION = {"spray", "spraying", "sprays", "apply", "applying", "treat", "treating", "treatment", "do", "something"}
+FILLER = {"should", "i", "to", "the", "my", "it", "this", "next", "week", "now", "today", "field", "crop", "paddy"}
 
 WAIT_FOR_ANSWER = "Not run: you are asking the farmer a question in this reply. Wait for their answer."
 ONE_QUESTION = "Not asked: you can ask the farmer only one question in a reply."
@@ -57,8 +70,22 @@ SAVE_FIRST = (
 
 
 def is_real_problem(problem: str | None) -> bool:
-    """True when the problem says something, not a placeholder such as "unknown"."""
-    return bool(problem) and problem.strip().lower().rstrip(".") not in PLACEHOLDERS
+    """True when the problem says something: not a placeholder such as "unknown", nor a bare "spray"."""
+    if not problem or problem.strip().lower().rstrip(".") in PLACEHOLDERS:
+        return False
+    words = [word for word in re.findall(r"[a-z]+", problem.lower()) if word not in FILLER]
+    return bool(words) and not set(words) <= BARE_ACTION
+
+
+def stated_goal(state: dict[str, Any]) -> str | None:
+    """The goal with a target the farmer named in this run of questions, such as "fertilise", or None.
+
+    The run of questions is the farmer's question and their answers since: one message per detail asked for.
+    """
+    farmer = [m.text for m in state.get("messages") or [] if isinstance(m, HumanMessage)]
+    words = " ".join(farmer[-(len(state.get("asked") or []) + 1):])
+    match = GOAL.search(words)
+    return match.group(0) if match else None
 
 
 def missing_details(needs: tuple[str, ...], requirements: Requirements | None) -> list[str]:
@@ -93,6 +120,11 @@ def why_not_ask(question_type: str, missing: str, state: dict[str, Any], saved: 
         return f"Not asked: a {question_type} question does not need the {missing}. Answer it without asking."
     if state.get("question"):
         return ONE_QUESTION
+    if missing == "problem" and (goal := stated_goal(state)):
+        return (
+            f'Not asked: the farmer said what the decision is for ("{goal}"). That goal is the problem: save it '
+            "with save_requirements, in the farmer's words, and answer."
+        )
     if missing == "field" and (field := known_field(state, saved)):
         return f"Not asked: the field is known ({field}). Use it; call save_requirements if it is not saved yet."
     if len(asked) >= MAX_QUESTIONS_IN_A_ROW:

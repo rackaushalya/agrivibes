@@ -66,12 +66,16 @@ def save_requirements(
     Args:
         field_id: The field's ID, exactly as FieldSat gives it, for example SL-PADDY-MINNERIYA.
         crop: The crop on the field, for example paddy.
-        problem: The farmer's question or problem, in a few words.
+        problem: The problem the farmer sees, or the goal of their decision, in a few words, for example
+            "leaf blast" or "apply fertiliser".
         timeframe: The period it is about, for example "this week". Use "now" if the farmer gave none.
     """
     # Ask First: a placeholder problem would let a decision skip asking the farmer what is wrong.
     if not is_real_problem(problem):
-        return "Not saved: the problem is empty or unknown. Use the farmer's own words, or ask them with clarify."
+        return (
+            "Not saved: the problem is empty or unknown, or an action with no target such as \"spray\". Use the "
+            "farmer's own words, or ask them with clarify."
+        )
     requirements = Requirements(field_id=field_id, crop=crop, problem=problem, timeframe=timeframe)
     # Long-term memory: the farmer's field is still known in their next conversation.
     if runtime.store is not None:

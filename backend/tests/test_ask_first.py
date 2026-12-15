@@ -9,7 +9,7 @@ import asyncio
 import logging
 
 import pytest
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from agrivibe.agents.orchestrator.ask_first import NEEDS, QUESTIONS, SAVE_FIRST, is_real_problem, why_not_ask
 from agrivibe.service.chatting import ChatService
@@ -94,9 +94,42 @@ def test_clarify_asks_only_what_the_question_needs(question_type, missing, state
 
 @pytest.mark.parametrize(("problem", "real"), [
     ("leaf blast", True), ("is the field stressed", True), ("", False), ("unknown", False), (" N/A ", False),
+    # A goal with a target is a decision's problem; an action with no target is not.
+    ("apply fertiliser", True), ("fertilise", True), ("top dressing", True), ("apply urea", True),
+    ("spray fungicide", True), ("harvest", True),
+    ("spray", False), ("Should I spray this week?", False), ("apply", False),
 ])
 def test_a_placeholder_is_not_a_problem(problem, real):
     assert is_real_problem(problem) == real
+
+
+def farmer_said(*messages: str) -> dict:
+    """The state of a run of questions: the farmer's messages, and one detail asked for after each but the last."""
+    return {"messages": [HumanMessage(m) for m in messages], "asked": ["field"] * (len(messages) - 1)}
+
+
+@pytest.mark.parametrize(("messages", "refused"), [
+    (["I farm SL-PADDY-MINNERIYA. Should I apply fertiliser this week?"], True),
+    (["Should I spray fungicide on SL-PADDY-POOR this week?"], True),
+    (["Should I fertilise SL-PADDY-INJECT this week?"], True),
+    (["Is it time to harvest my paddy?"], True),
+    (["Should I apply fertiliser?", "Minneriya"], True),  # the goal came before the field question
+    (["Should I spray?"], False),  # an action with no target: ask what the problem is
+    (["Should I spray?", "Minneriya"], False),
+])
+def test_clarify_does_not_ask_for_the_problem_when_the_farmer_named_a_goal(messages, refused):
+    reason = why_not_ask("decision", "problem", farmer_said(*messages), None)
+
+    assert (reason is not None) == refused
+    if refused:
+        assert reason.startswith("Not asked: the farmer said what the decision is for")
+
+
+def test_a_goal_from_an_earlier_answered_question_does_not_count():
+    state = {"messages": [HumanMessage("Should I apply fertiliser on Minneriya?"), AIMessage("Wait two days."),
+                          HumanMessage("Should I spray?")], "asked": []}
+
+    assert why_not_ask("decision", "problem", state, None) is None
 
 
 # The acceptance examples, through POST /chat
@@ -321,6 +354,53 @@ def test_a_specialist_that_refuses_for_no_saved_field_is_logged(client, vector_s
     assert body["findings"]["farm_context"]["data"] == {}
     assert "ask_first_blocked" in body["guardrails"]
     assert "guardrail ask_first_blocked: ask_farm_context_agent: No field is saved yet" in caplog.text
+
+
+@pytest.mark.parametrize(("question", "goal"), [
+    ("I farm SL-PADDY-MINNERIYA. Should I apply fertiliser this week?", "apply fertiliser"),
+    ("Should I spray fungicide on SL-PADDY-MINNERIYA this week?", "spray fungicide"),
+])
+def test_a_decision_with_a_field_and_a_goal_is_answered_without_a_question(client, vector_store, question, goal):
+    # Found in CI: the smoke items' decisions got a problem question. A goal with a target is the problem.
+    _, models = use_orchestrator(
+        vector_store,
+        **{**SPRAY_CONVERSATION, "orchestrator": [
+            ask("decision", "problem"),  # the model is too strict; clarify refuses
+            calls(("save_requirements", {**LEAF_BLAST, "problem": goal})),
+            calls(("ask_farm_context_agent", {"task": "NDVI trend over 14 days"}),
+                  ("ask_weather_agent", {"task": "Rain last week and next 48 hours"})),
+            calls(("ask_advisory_agent", {"decision": question})),
+        ]},
+    )
+
+    body = chat(client, question)
+
+    assert tool_replies(models, call=1)[0].startswith("Not asked: the farmer said what the decision is for")
+    assert body["status"] == "answered"
+    assert body["requirements"]["problem"] == goal
+    assert specialists_run(models) == ["weather", "farm_context", "advisory"]
+    assert body["answer"].startswith("Wait two days")
+
+
+def test_a_bare_spray_asks_for_the_field_then_the_problem(client, vector_store):
+    _, models = use_orchestrator(
+        vector_store,
+        orchestrator=[
+            ask("decision", "field"),
+            # The model tries to save "spray" as the problem; it is an action with no target, so it is refused.
+            calls(("save_requirements", {**LEAF_BLAST, "problem": "spray"})),
+            ask("decision", "problem"),
+        ],
+    )
+
+    first = chat(client, "Should I spray?")
+    second = chat(client, "Minneriya", thread_id=first["thread_id"])
+
+    assert [first["answer"], second["answer"]] == [QUESTIONS["field"], QUESTIONS["problem"]]
+    assert [first["status"], second["status"]] == ["needs_clarification", "needs_clarification"]
+    assert tool_replies(models, call=2)[0].startswith("Not saved: the problem is empty or unknown")
+    assert second["requirements"] is None
+    assert specialists_run(models) == []
 
 
 def test_a_saved_field_is_not_enough_for_the_advisory_agent(client, vector_store):
