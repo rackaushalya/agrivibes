@@ -452,7 +452,7 @@ def test_the_harness_sends_earlier_turns_on_one_thread_and_saves_the_field(vecto
             AIMessage(content="Wait two days before you spray."),  # the item's input, on the same thread
         ],
     )
-    runner = Runner(ChatService(agent), judge=None, settings=None)
+    runner = Runner({None: ChatService(agent)}, judge=None, settings=None)  # one service per corpus (Safety Net)
     item = Item(id="saved", input="Leaf blast", rubric="", saved_field=MINNERIYA, turns=["Should I spray?"],
                 status="answered")
 

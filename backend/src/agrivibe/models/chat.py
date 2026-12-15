@@ -37,7 +37,7 @@ class Finding(BaseModel):
 class ChatResponse(BaseModel):
     """AgriVibe's reply, the tools the orchestrator called, and what central memory holds."""
 
-    message: str
+    message: str = Field(description="What the farmer wrote. With guardrails on, NIC and phone numbers are hidden.")
     user_id: str
     thread_id: str = Field(description="The conversation this reply belongs to. Send it back to continue.")
     answer: str = Field(description="The reply. When status is needs_clarification, the one question to answer.")

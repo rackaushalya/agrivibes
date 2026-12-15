@@ -1,7 +1,7 @@
 from uuid import uuid4
 
 from langchain_core.callbacks import BaseCallbackHandler
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from agrivibe.agents.orchestrator.memory import FarmerContext
 from agrivibe.core.guardrails import start_recording
@@ -72,13 +72,16 @@ class ChatService:
         )
         if self.observability is not None and trace_id is not None:
             self.observability.record_events(trace_id, events)
+        turn = current_turn(result["messages"])
+        # The farmer's message as the state holds it: with guardrails on, PIIGuard has hidden NIC and phone numbers.
+        stored = turn[0].text if turn and isinstance(turn[0], HumanMessage) else message
         return ChatResponse(
-            message=message,
+            message=stored,
             user_id=user_id,
             thread_id=thread_id,
             answer=result["messages"][-1].text,
             status="needs_clarification" if result.get("question") else "answered",
-            tools_called=tools_called(current_turn(result["messages"])),
+            tools_called=tools_called(turn),
             requirements=result.get("requirements"),
             findings=result.get("findings") or {},
             trace_id=trace_id,

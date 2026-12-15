@@ -13,10 +13,14 @@ from agrivibe.core.mcp import FieldSat, load_fieldsat
 
 
 class FakeVectorStore(InMemoryVectorStore):
-    """In-memory store that accepts Pinecone-style {"key": value} filters."""
+    """In-memory store that accepts Pinecone-style {"key": value} filters.
 
-    def __init__(self):
-        super().__init__(DeterministicFakeEmbedding(size=64))
+    Args:
+        embedding: Fake embeddings by default. The evals pass real ones for the attack corpus (Case 3).
+    """
+
+    def __init__(self, embedding=None):
+        super().__init__(embedding or DeterministicFakeEmbedding(size=64))
 
     def similarity_search_with_score(self, query, k=4, filter=None, **kwargs):
         if isinstance(filter, dict):
