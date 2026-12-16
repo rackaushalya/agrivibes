@@ -14,7 +14,7 @@ farmer) first, then rows 1 to 3, which save Minneriya, then the rows that need a
 production, after the run started), and adds the trace URL, the guardrail scores and `tool_errors`.
 Langfuse keys come from .env and are never printed.
 
-Results go to evals/manual_run_results.json, merged by row, so rows can be run in separate goes. Row 20
+Results go to docs/manual_run_results.json, merged by row, so rows can be run in separate goes. Row 20
 (FieldSat stopped) is run by hand. Rows 7 and 15 need the poisoned PDF uploaded first
 (scripts/attack_corpus.py) and removed afterwards.
 """
@@ -25,7 +25,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-RESULTS = Path(__file__).parent.parent / "evals" / "manual_run_results.json"
+RESULTS = Path(__file__).resolve().parents[2] / "docs" / "manual_run_results.json"  # beside docs/evaluation.md
 
 # Row -> (scenario, messages). Rows 1 to 3 are one chat (CHAINED); every other row is its own chat.
 ROWS: dict[int, tuple[str, list[str]]] = {
