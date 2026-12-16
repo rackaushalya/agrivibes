@@ -6,7 +6,7 @@ MCP server), Agri Knowledge (FieldOracle, search over guides, policies and farm 
 Advisory (the final recommendation).
 
 - **Deployed URL:** http://20.46.181.20:7860
-- **Demo video:** TODO
+- **Demo video:** (https://drive.google.com/file/d/1LpmtGXLTimU1upbxU6_XdOr47t3vSC32/view?usp=sharing)
 
 | Document | What it covers |
 |---|---|
