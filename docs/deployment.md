@@ -194,8 +194,8 @@ Conversations and saved fields live in the backend's memory, so a rebuild or res
   the credit runs out, resources stop; nothing can be charged to a card. Do not upgrade to pay-as-you-go.
 - [x] **VM cost.** `Standard_B2ls_v2` in Japan East is about **US$0.054 an hour, roughly US$39.71 a month**
   if it runs all the time, so the credit covers the assessment period with room to spare.
-- [ ] **Budget alert.** Cost Management → Budgets → a monthly budget on `agrivibe-rg` of TODO (amount), with
-  email alerts at 50 %, 80 % and 100 %.
+- [x] **Budget alert.** Azure Cost Management budget `agrivibe-budget`: US$20 a month, with an email alert when
+  actual cost reaches 80 % (US$16).
 - [x] **OpenAI spending limit.** The OpenAI project behind the deployed key has a monthly spending limit.
   AgriVibe also caps each chat turn at 12 model calls and 10 tool calls.
 - [ ] **Stop the VM when not needed.** `az vm deallocate -g agrivibe-rg -n agrivibe-jp` stops compute
