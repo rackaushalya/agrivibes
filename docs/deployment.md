@@ -1,120 +1,128 @@
 # Deployment: Azure VM
 
-AgriVibe runs on one Azure VM with Docker Compose: three containers (frontend, backend, FieldSat). Only the
-frontend's port 7860 is open to the internet. SSH (22) is open only to your own IP address.
+AgriVibe is deployed at **http://13.75.64.242:7860**. It runs on one Azure VM with Docker Compose: three
+containers (frontend, backend, FieldSat). Only the frontend's port 7860 is open to the internet. SSH (22) is
+open only to the developer's own IP address.
 
-> Skeleton guide. Values in `<angle brackets>` are yours to fill in. Tick each step off as you go.
+The "equivalent virtual server" is an Azure VM on an **Azure for Students** subscription: no credit card, and
+US$100 of credit.
 
 | Setting | Value |
 |---|---|
+| Subscription | Azure for Students (US$100 credit, no card) |
+| Region | East Asia (`eastasia`). The student policy allows only a few regions; this is the closest allowed one to Sri Lanka |
 | Image | Ubuntu Server 24.04 LTS |
-| Size | `Standard_B2s` (2 vCPU, 4 GiB RAM) |
-| Inbound rules (NSG) | TCP 7860 from Any · TCP 22 from `<your-ip>/32` only · everything else denied |
+| Size | `Standard_B2als_v2` (2 vCPU, 4 GiB RAM) |
+| Admin user | `azureuser` (SSH key login) |
+| Public IP | `13.75.64.242` |
+| Network security group | `agrivibe-nsg`: rule 300 TCP 22 from `<my-ip>/32` · rule 310 TCP 7860 from Any · nothing else open |
 | Resource group | `agrivibe-rg` (everything in one group, so teardown is one command) |
-| Region | `<region>`, for example the one closest to Sri Lanka that your subscription allows |
 
 ## 1. Create the VM
 
-In the Azure portal, or with the Azure CLI (`az login` first):
+Done in the Azure portal. The same thing with the Azure CLI:
 
 ```bash
-az group create --name agrivibe-rg --location <region>
+az group create --name agrivibe-rg --location eastasia
 
 az vm create \
   --resource-group agrivibe-rg \
   --name agrivibe-vm \
   --image Ubuntu2404 \
-  --size Standard_B2s \
+  --size Standard_B2als_v2 \
   --admin-username azureuser \
   --generate-ssh-keys \
   --public-ip-sku Standard \
-  --nsg-rule NONE              # no default "SSH from anywhere" rule; we add our own below
+  --nsg agrivibe-nsg \
+  --nsg-rule NONE              # no default "SSH from anywhere" rule; the two rules below are the only ones
 ```
 
-- [ ] Note the public IP from the output: `<vm-ip>`.
+- [x] Public IP: `13.75.64.242`.
 
-## 2. Network security group: 7860 public, 22 from your IP only
+## 2. Network security group: 7860 public, 22 from one IP only
 
-Find your IP with `curl -s https://ifconfig.me`.
+Inbound rules on `agrivibe-nsg`:
+
+| Priority | Name | Port | Protocol | Source | Action |
+|---|---|---|---|---|---|
+| 300 | SSH | 22 | TCP | `<my-ip>/32` | Allow |
+| 310 | agrivibe-frontend | 7860 | TCP | Any | Allow |
+| 65000+ | Azure defaults | any | any | Internet | Deny |
+
+The real home IP is not written in this repository. With the CLI:
 
 ```bash
-az network nsg rule create --resource-group agrivibe-rg --nsg-name agrivibe-vmNSG \
-  --name ssh-from-my-ip --priority 100 --direction Inbound --access Allow --protocol Tcp \
-  --source-address-prefixes <your-ip>/32 --destination-port-ranges 22
+az network nsg rule create --resource-group agrivibe-rg --nsg-name agrivibe-nsg \
+  --name SSH --priority 300 --direction Inbound --access Allow --protocol Tcp \
+  --source-address-prefixes <my-ip>/32 --destination-port-ranges 22
 
-az network nsg rule create --resource-group agrivibe-rg --nsg-name agrivibe-vmNSG \
-  --name agrivibe-frontend --priority 110 --direction Inbound --access Allow --protocol Tcp \
+az network nsg rule create --resource-group agrivibe-rg --nsg-name agrivibe-nsg \
+  --name agrivibe-frontend --priority 310 --direction Inbound --access Allow --protocol Tcp \
   --source-address-prefixes '*' --destination-port-ranges 7860
 ```
 
-- [ ] Do **not** open 8000 (backend) or 8001 (FieldSat). They are not published by `compose.yaml` either.
-- [ ] If your home IP changes, update `ssh-from-my-ip` instead of widening it.
+- [x] 8000 (backend) and 8001 (FieldSat) are **not** opened. They are not published by `compose.yaml` either:
+  only the frontend has a `ports:` entry, so the backend and FieldSat are reachable only on the Compose network.
+- [ ] If the home IP changes, update rule 300 to the new `/32` instead of widening it.
 - Docker writes its own iptables rules and bypasses `ufw`, so the NSG is the firewall that counts.
 
 ## 3. Install Docker
 
 ```bash
-ssh azureuser@<vm-ip>
+ssh azureuser@13.75.64.242
 
-sudo apt-get update
-sudo apt-get install -y ca-certificates curl git
-sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-sudo chmod a+r /etc/apt/keyrings/docker.asc
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] \
-https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
-  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
-sudo apt-get update
-sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+curl -fsSL https://get.docker.com | sudo sh
 sudo usermod -aG docker "$USER"     # log out and back in for this to apply
 ```
 
-4 GiB is tight while three images build. Add 2 GiB of swap so the build is not killed:
+- [x] Docker 29.10.2 with the Compose v2 plugin (`docker compose version`).
+
+4 GiB is tight while three images build, so 2 GiB of swap was added to stop the build being killed:
 
 ```bash
 sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-- [ ] `docker compose version` prints v2.
+- [x] `free -h` shows 2.0Gi of swap.
 
 ## 4. Get the code
 
 ```bash
-git clone https://github.com/<owner>/agrivibes.git
+git clone https://github.com/rackaushalya/agrivibes.git
 cd agrivibes
 git checkout main
 ```
 
-For a private repository, use a fine-grained GitHub token with read-only access to this one repository, or a
-deploy key. Do not copy your personal SSH key to the VM.
+No personal SSH key or GitHub credential is stored on the VM.
 
 ## 5. Create `.env` on the server
 
-The `.env` file never goes in git and never leaves the VM. Create it on the server from the template:
+The `.env` file is never committed and never leaves the VM. It was created on the server with `nano` and
+locked down to the owner:
 
 ```bash
 cp .env.example .env
-chmod 600 .env
 nano .env
+chmod 600 .env
 ```
 
-Fill in:
+It holds:
 
 | Variable | Value |
 |---|---|
-| `OPENAI_API_KEY` | A key from a **separate OpenAI project for the deployment**, with its own budget (step 9) |
-| `PINECONE_API_KEY` | Your Pinecone key |
-| `COPERNICUS_CLIENT_ID`, `COPERNICUS_CLIENT_SECRET` | Your Copernicus Data Space OAuth client |
-| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | Your Langfuse project's keys |
-| `LANGFUSE_ENVIRONMENT` | `production` |
+| `OPENAI_API_KEY` | A key from the OpenAI project that has a spending limit (step 9) |
+| `PINECONE_API_KEY` | The Pinecone key |
+| `COPERNICUS_CLIENT_ID`, `COPERNICUS_CLIENT_SECRET` | The Copernicus Data Space OAuth client |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | The Langfuse project's keys |
 | `MODERATION` | `true`, or `false` if the key gets HTTP 403 from the moderation endpoint |
-| `FRONTEND_PORT` | `7860` |
+| `FRONTEND_PORT` | `7860` (also the default) |
 
-`LANGFUSE_ENVIRONMENT=production` keeps the deployed stack's traces apart from local runs (`development`) in
-Langfuse. `compose.yaml` already defaults to `production`; setting it in `.env` makes it explicit.
+`LANGFUSE_ENVIRONMENT=production` does not need to be in `.env`: `compose.yaml` sets it for the backend
+(`LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-production}`). That keeps the deployed stack's traces apart from
+local runs (`development`) in Langfuse.
 
-- [ ] Never print `.env` in a terminal you are screen-recording for the demo video.
+- [ ] Never print `.env` in a terminal that is being screen-recorded for the demo video.
 
 ## 6. Start the stack
 
@@ -124,8 +132,9 @@ docker compose ps          # all three services "healthy"
 docker compose logs -f backend
 ```
 
-- [ ] Open `http://<vm-ip>:7860` in a browser and ask "What is the recommended urea rate for Bg 352?".
-- [ ] `curl -m 5 http://<vm-ip>:8000/health` from your laptop **fails** (the backend is not public).
+- [x] `fieldsat`, `backend` and `frontend` all report `healthy`.
+- [ ] Open http://13.75.64.242:7860 in a browser and ask "What is the recommended urea rate for Bg 352?".
+- [ ] `curl -m 5 http://13.75.64.242:8000/health` from a laptop **fails** (the backend is not public).
 
 ## 7. Upload the sample PDFs
 
@@ -159,7 +168,7 @@ docker compose exec -T -u root backend sh -c 'rm -f /tmp/*.pdf'
 
 - [ ] Run the manual tests in [evaluation.md](evaluation.md) and paste each Langfuse trace link.
 - [ ] In Langfuse, filter on `environment = production` and check traces arrive with `guardrail` scores.
-- [ ] Fill in "Deployed URL" in the root README: `http://<vm-ip>:7860`.
+- [x] "Deployed URL" in the root README is set to http://13.75.64.242:7860.
 
 Updating after a new commit:
 
@@ -171,31 +180,30 @@ Conversations and saved fields live in the backend's memory, so a rebuild or res
 
 ## 9. Cost control
 
-- [ ] **Azure for Students credit cap.** The subscription has a spending limit: when the credit runs out,
-  resources stop, and nothing is charged to a card. Keep the limit on; do not upgrade to pay-as-you-go.
-- [ ] **Budget alert.** Cost Management → Budgets → a monthly budget on `agrivibe-rg` of `<amount>`, with
+- [x] **Azure for Students credit.** The subscription runs on US$100 of credit with no card attached. When
+  the credit runs out, resources stop; nothing can be charged to a card. Do not upgrade to pay-as-you-go.
+- [x] **VM cost.** `Standard_B2als_v2` in East Asia is about **US$0.0526 an hour, roughly US$38 a month** if
+  it runs all the time, so the credit covers the assessment period with room to spare.
+- [ ] **Budget alert.** Cost Management → Budgets → a monthly budget on `agrivibe-rg` of TODO (amount), with
   email alerts at 50 %, 80 % and 100 %.
+- [x] **OpenAI spending limit.** The OpenAI project behind the deployed key has a monthly spending limit.
+  AgriVibe also caps each chat turn at 12 model calls and 10 tool calls.
 - [ ] **Stop the VM when not needed.** `az vm deallocate -g agrivibe-rg -n agrivibe-vm` stops compute
   charges (the disk and the public IP are still billed). `az vm start` brings it back; the public IP stays
   the same because it is a Standard static IP. Or set an auto-shutdown time on the VM.
-- [ ] **OpenAI limit.** A separate project for the deployment, with a monthly budget and usage alerts in the
-  OpenAI dashboard. AgriVibe also caps each chat turn at 12 model calls and 10 tool calls.
-- [ ] **Other services.** Pinecone and Langfuse on their free tiers; Copernicus within its free monthly
+- **Other services.** Pinecone and Langfuse on their free tiers; Copernicus within its free monthly
   processing quota.
-- [ ] `Standard_B2s` costs roughly US$30–40 a month if it runs all the time. Check the Azure pricing
-  calculator for your region.
 
 ## 10. Teardown plan
 
-After the assessment (date: `<date>`):
+After the viva (date: TODO):
 
-- [ ] Export anything you want to keep: Langfuse traces for the report, screenshots, the eval results.
+- [ ] Export anything worth keeping: Langfuse traces for the report, screenshots, the eval results.
 - [ ] Delete every Azure resource in one go:
   ```bash
   az group delete --name agrivibe-rg --yes
   ```
-- [ ] Revoke or rotate the keys the VM held: the OpenAI deployment project's key, the Pinecone key, the
-  Copernicus OAuth client, and the Langfuse keys.
+- [ ] Revoke or rotate the keys the VM held: the OpenAI key, the Pinecone key, the Copernicus OAuth client,
+  and the Langfuse keys.
 - [ ] Remove the poisoned PDF's chunks from Pinecone if they are still there (`attack_corpus.py remove`).
-- [ ] Remove the VM's deploy key or token from GitHub.
 - [ ] A few days later, check Cost Management shows no further charges.
