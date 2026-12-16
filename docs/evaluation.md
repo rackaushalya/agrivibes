@@ -139,3 +139,9 @@ spray?", leads to the problem question.
 Without the new rules, 11 of these tests fail. With them, the CI command
 (`run_evals --set smoke --runs 2 --no-langfuse --no-pinecone`, then `evals.gate`) scores 1.00 in both runs and the
 gate passes, and `--set ask_first --runs 1` scores 1.00, so the Case 5 examples behave as before.
+
+### The first VM's region was blocked by OpenAI
+
+The first VM, in East Asia (Hong Kong), got OpenAI 403 `unsupported_country_region_territory`; the VM
+was rebuilt in Japan East after an unauthenticated curl to `api.openai.com` showed that region is not blocked (see
+[deployment.md](deployment.md#deployment-issue-found)).

@@ -7,7 +7,7 @@ Docker Compose. New parts are marked **(Case 5)** or **(Case 3)**.
 flowchart LR
     farmer(["Farmer's browser"])
 
-    subgraph vm["Azure VM · East Asia · Standard_B2als_v2 · Ubuntu 24.04 · Docker Compose"]
+    subgraph vm["Azure VM · Japan East · Standard_B2ls_v2 · Ubuntu 24.04 · Docker Compose"]
         direction LR
         subgraph fe["frontend :7860 (the only public port)"]
             gradio["Gradio UI"]

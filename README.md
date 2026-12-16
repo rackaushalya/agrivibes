@@ -5,7 +5,7 @@ orchestrator agent coordinates four specialists: Weather and Farm Context (satel
 MCP server), Agri Knowledge (FieldOracle, search over guides, policies and farm records in Pinecone) and
 Advisory (the final recommendation).
 
-- **Deployed URL:** http://13.75.64.242:7860
+- **Deployed URL:** http://20.46.181.20:7860
 - **Demo video:** TODO
 
 | Document | What it covers |
