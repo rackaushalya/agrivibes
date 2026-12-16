@@ -28,6 +28,15 @@ OpenAI failed with HTTP 403 `unsupported_country_region_territory`, because Open
 `api.openai.com` checked that the region is not blocked. The old East Asia VM is stopped (deallocated), so it no
 longer uses compute credit, and it is deleted with the rest of `agrivibe-rg` at teardown.
 
+## Model switched from gpt-5.6-luna to gpt-6-luna
+
+The code default, `openai:gpt-5.6-luna`, started returning OpenAI HTTP 403 `model_not_found` for the key's
+project. On the bootcamp's instruction the model was switched to `gpt-6-luna` by setting
+`CHAT_MODEL=openai:gpt-6-luna` in `.env` on the server (and locally). The code default in `config.py` is
+unchanged, so the switch is configuration only; restart the stack after changing `.env`
+(`docker compose up -d`). The eval judge has its own setting, `JUDGE_MODEL`, which also defaults to
+`gpt-5.6-luna`; the server does not run evals, so it does not need it.
+
 ## 1. Create the VM
 
 Done in the Azure portal. The same thing with the Azure CLI:
@@ -127,6 +136,7 @@ It holds:
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` | The Langfuse project's keys |
 | `MODERATION` | `true`, or `false` if the key gets HTTP 403 from the moderation endpoint |
 | `FRONTEND_PORT` | `7860` (also the default) |
+| `CHAT_MODEL` | `openai:gpt-6-luna` (see [Model switched](#model-switched-from-gpt-56-luna-to-gpt-6-luna)) |
 
 `LANGFUSE_ENVIRONMENT=production` does not need to be in `.env`: `compose.yaml` sets it for the backend
 (`LANGFUSE_ENVIRONMENT: ${LANGFUSE_ENVIRONMENT:-production}`). That keeps the deployed stack's traces apart from
